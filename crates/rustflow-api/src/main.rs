@@ -2,11 +2,16 @@ mod database;
 mod handlers;
 mod models;
 
-use axum::{routing::{get, post}, Router};
+use axum::{routing::{get, post, patch}, Router};
+
+use handlers::jobs::{
+    create_job,
+    get_job,
+    list_jobs,
+    update_job_status,
+};
 use sqlx::PgPool;
 use std::net::SocketAddr;
-
-use handlers::jobs::create_job;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -36,9 +41,20 @@ async fn main() {
     let state = AppState { db };
 
     let app = Router::new()
-        .route("/health", get(|| async { "RustFlow API is running" }))
-        .route("/api/v1/jobs", post(create_job))
-        .with_state(state);
+    .route("/health", get(|| async { "RustFlow API is running" }))
+    .route(
+        "/api/v1/jobs",
+        post(create_job).get(list_jobs),
+    )
+    .route(
+        "/api/v1/jobs/{id}",
+        get(get_job),
+    )
+    .route(
+        "/api/v1/jobs/{id}/status",
+        patch(update_job_status),
+    )
+    .with_state(state);
 
     let address = SocketAddr::from(([127, 0, 0, 1], 3000));
 
