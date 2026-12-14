@@ -1,20 +1,20 @@
 use axum::{
+    Json,
     extract::{Path, Query, State},
     http::StatusCode,
-    Json,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::AppState;
 use crate::models::job::{CreateJobRequest, Job};
 use crate::models::status::JobStatus;
-use crate::AppState;
+use crate::queue::publisher::publish_job;
 
 pub async fn create_job(
     State(state): State<AppState>,
     Json(request): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<Job>), (StatusCode, String)> {
-
     if request.job_type.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -52,7 +52,7 @@ pub async fn create_job(
             max_attempts,
             scheduled_at,
             created_at
-        "#
+        "#,
     )
     .bind(request.job_type)
     .bind(request.payload)
@@ -60,12 +60,23 @@ pub async fn create_job(
     .bind(max_attempts)
     .fetch_one(&state.db)
     .await
-    .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?;
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+
+    let stream_id = publish_job(&state.redis, job.id, &job.job_type)
+        .await
+        .map_err(|error| {
+            eprintln!("Redis publishing failed: {}", error);
+
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Job was saved, but publishing to Redis failed".to_string(),
+            )
+        })?;
+
+    println!(
+        "Job {} published to Redis with stream ID {}",
+        job.id, stream_id
+    );
 
     Ok((StatusCode::CREATED, Json(job)))
 }
@@ -80,7 +91,6 @@ pub async fn list_jobs(
     State(state): State<AppState>,
     Query(params): Query<Pagination>,
 ) -> Result<Json<Vec<Job>>, (StatusCode, String)> {
-
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
 
@@ -101,18 +111,13 @@ pub async fn list_jobs(
         FROM jobs
         ORDER BY created_at DESC
         LIMIT $1 OFFSET $2
-        "#
+        "#,
     )
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
     .await
-    .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?;
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
     Ok(Json(jobs))
 }
@@ -121,7 +126,6 @@ pub async fn get_job(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Job>, (StatusCode, String)> {
-
     let job = sqlx::query_as::<_, Job>(
         r#"
         SELECT
@@ -136,24 +140,16 @@ pub async fn get_job(
             created_at
         FROM jobs
         WHERE id = $1
-        "#
+        "#,
     )
     .bind(id)
     .fetch_optional(&state.db)
     .await
-    .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?;
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
     match job {
         Some(job) => Ok(Json(job)),
-        None => Err((
-            StatusCode::NOT_FOUND,
-            "Job not found".to_string(),
-        )),
+        None => Err((StatusCode::NOT_FOUND, "Job not found".to_string())),
     }
 }
 
@@ -167,31 +163,21 @@ pub async fn update_job_status(
     Path(id): Path<Uuid>,
     Json(request): Json<UpdateJobStatus>,
 ) -> Result<Json<Job>, (StatusCode, String)> {
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
-    let mut tx = state.db.begin().await.map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?;
+    let current_status =
+        sqlx::query_scalar::<_, String>("SELECT status FROM jobs WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
-    let current_status = sqlx::query_scalar::<_, String>(
-        "SELECT status FROM jobs WHERE id = $1 FOR UPDATE"
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?;
-
-    let current_status = current_status.ok_or((
-        StatusCode::NOT_FOUND,
-        "Job not found".to_string(),
-    ))?;
+    let current_status =
+        current_status.ok_or((StatusCode::NOT_FOUND, "Job not found".to_string()))?;
 
     let current: JobStatus = match current_status.as_str() {
         "PENDING" => JobStatus::Pending,
@@ -234,25 +220,17 @@ pub async fn update_job_status(
             max_attempts,
             scheduled_at,
             created_at
-        "#
+        "#,
     )
     .bind(request.status.as_str())
     .bind(id)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?;
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
-    tx.commit().await.map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?;
+    tx.commit()
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
     Ok(Json(job))
 }
