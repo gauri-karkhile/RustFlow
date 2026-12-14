@@ -1,45 +1,16 @@
 mod database;
+mod handlers;
+mod models;
 
-use axum::{routing::get, Json, Router};
-use serde::Serialize;
+use axum::{routing::{get, post}, Router};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 
+use handlers::jobs::create_job;
+
 #[derive(Clone)]
-struct AppState {
-    db: PgPool,
-}
-
-#[derive(Serialize)]
-struct HealthResponse {
-    status: String,
-    service: String,
-}
-
-async fn health_check() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok".to_string(),
-        service: "rustflow-api".to_string(),
-    })
-}
-
-async fn database_check(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> Json<HealthResponse> {
-    let result = sqlx::query("SELECT 1")
-        .execute(&state.db)
-        .await;
-
-    match result {
-        Ok(_) => Json(HealthResponse {
-            status: "connected".to_string(),
-            service: "postgresql".to_string(),
-        }),
-        Err(_) => Json(HealthResponse {
-            status: "disconnected".to_string(),
-            service: "postgresql".to_string(),
-        }),
-    }
+pub struct AppState {
+    pub db: PgPool,
 }
 
 #[tokio::main]
@@ -55,11 +26,18 @@ async fn main() {
 
     println!("Connected to PostgreSQL!");
 
+    sqlx::migrate!("./migrations")
+        .run(&db)
+        .await
+        .expect("Database migration failed");
+
+    println!("Database migrations completed!");
+
     let state = AppState { db };
 
     let app = Router::new()
-        .route("/health", get(health_check))
-        .route("/health/database", get(database_check))
+        .route("/health", get(|| async { "RustFlow API is running" }))
+        .route("/api/v1/jobs", post(create_job))
         .with_state(state);
 
     let address = SocketAddr::from(([127, 0, 0, 1], 3000));
@@ -68,7 +46,7 @@ async fn main() {
         .await
         .expect("Failed to bind address");
 
-    println!("RustFlow API running at http://{}", address);
+    println!("RustFlow running at http://{}", address);
 
     axum::serve(listener, app)
         .await
